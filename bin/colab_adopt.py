@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""
+colab-adopt: Adopt browser-opened Google Colab [?] runtimes into google-colab-cli,
+or cleanly unassign orphaned [?] web runtimes without burning Compute Units.
+
+Bypasses the google-colab-cli 0.8.0 30-second POST /tun/m/assign 503 gateway bug
+by adopting runtimes provisioned via the Colab Web UI into colab-cli's StateStore.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+
+def _apply_profile_env(profile_home: Optional[str]) -> None:
+    if not profile_home:
+        return
+    p = Path(profile_home).expanduser().resolve()
+    if not p.is_dir():
+        print(f"Error: --profile-home directory does not exist: {p}", file=sys.stderr)
+        raise SystemExit(2)
+    os.environ["HOME"] = str(p)
+    os.environ["XDG_CONFIG_HOME"] = str(p / ".config")
+    os.environ["XDG_DATA_HOME"] = str(p / ".local" / "share")
+
+
+def _hardware_label(a) -> str:
+    acc = getattr(a.accelerator, "name", str(a.accelerator))
+    var = getattr(a.variant, "name", str(a.variant))
+    if acc and acc != "NONE":
+        return acc
+    if var == "DEFAULT":
+        return "CPU"
+    return var
+
+
+def _shape_label(a) -> str:
+    sh = getattr(a.machine_shape, "name", str(a.machine_shape))
+    return "High-RAM" if sh == "HIGH_RAM" else "Standard"
+
+
+def _is_gpu_or_tpu(a) -> bool:
+    var = getattr(a.variant, "name", str(a.variant))
+    acc = getattr(a.accelerator, "name", str(a.accelerator))
+    return var in ("GPU", "TPU") or (acc not in ("NONE", ""))
+
+
+def _pick_auto_name(a, existing_names: set) -> str:
+    hw = _hardware_label(a).lower()
+    base = re.sub(r"[^a-z0-9_-]+", "-", hw).strip("-") or "colab"
+    if base not in existing_names:
+        return base
+    i = 2
+    while f"{base}-{i}" in existing_names:
+        i += 1
+    return f"{base}-{i}"
+
+
+def _load_state():
+    try:
+        from colab_cli.common import State  # type: ignore
+    except ImportError:
+        print(
+            "Error: `colab_cli` not found in this Python environment.\n"
+            "Install `google-colab-cli` or set COLAB_CLI_PYTHON=/path/to/colab-venv/bin/python.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    state = State()
+    local_sessions, assignments = state.sync_sessions()
+    ep_to_name: Dict[str, str] = {s.endpoint: name for name, s in local_sessions.items()}
+    return state, local_sessions, assignments, ep_to_name
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    _state, _local, assignments, ep_to_name = _load_state()
+    if not assignments:
+        print("[colab-adopt] No active sessions found on server.")
+        return 0
+
+    rows: List[Tuple[str, str, str, str, str]] = []
+    for a in assignments:
+        local_name = ep_to_name.get(a.endpoint, "[?] web")
+        rows.append(
+            (
+                local_name,
+                a.endpoint,
+                _hardware_label(a),
+                _shape_label(a),
+                getattr(a.variant, "name", str(a.variant)),
+            )
+        )
+
+    headers = ("LOCAL NAME", "ENDPOINT", "HARDWARE", "SHAPE", "VARIANT")
+    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print("  ".join("-" * w for w in widths))
+    for r in rows:
+        print(fmt.format(*r))
+    return 0
+
+
+def cmd_adopt(args: argparse.Namespace) -> int:
+    from colab_cli.state import SessionState  # type: ignore
+
+    state, local_sessions, assignments, ep_to_name = _load_state()
+    if not assignments:
+        print("[colab-adopt] No active sessions found on server. Open a runtime in Colab Web UI first.")
+        return 1
+
+    targets = []
+    if args.endpoint:
+        matches = [a for a in assignments if a.endpoint == args.endpoint or a.endpoint.startswith(args.endpoint)]
+        if not matches:
+            print(f"[colab-adopt] Endpoint not found: {args.endpoint}", file=sys.stderr)
+            return 1
+        if len(matches) > 1:
+            print(
+                f"[colab-adopt] Ambiguous prefix '{args.endpoint}', matches: {[m.endpoint for m in matches]}",
+                file=sys.stderr,
+            )
+            return 1
+        targets = matches
+    elif args.all:
+        targets = [a for a in assignments if (a.endpoint not in ep_to_name or args.force)]
+        if args.gpu_only:
+            targets = [a for a in targets if _is_gpu_or_tpu(a)]
+    else:
+        unadopted = [a for a in assignments if a.endpoint not in ep_to_name]
+        if args.gpu_only:
+            unadopted = [a for a in unadopted if _is_gpu_or_tpu(a)]
+        else:
+            # Prefer GPU/TPU runtimes if both GPU and idle CPU web runtimes exist
+            gpu_unadopted = [a for a in unadopted if _is_gpu_or_tpu(a)]
+            if gpu_unadopted:
+                unadopted = gpu_unadopted
+
+        if not unadopted:
+            print("[colab-adopt] No unadopted sessions found. Use `colab-adopt list` to inspect existing sessions.")
+            return 1
+        if len(unadopted) > 1:
+            print("[colab-adopt] Multiple unadopted sessions found; pass an endpoint or `--all`:")
+            for a in unadopted:
+                print(f"  - {a.endpoint}  ({_hardware_label(a)} / {_shape_label(a)})")
+            return 1
+        targets = unadopted
+
+    if args.name and len(targets) > 1:
+        print("[colab-adopt] Cannot use --name when adopting multiple sessions.", file=sys.stderr)
+        return 2
+
+    existing_names = set(local_sessions.keys())
+    adopted_count = 0
+    for a in targets:
+        if a.endpoint in ep_to_name and not args.force:
+            print(f"[colab-adopt] Already adopted: {a.endpoint} as '{ep_to_name[a.endpoint]}' (use --force to rebind)")
+            continue
+
+        name = args.name if args.name else _pick_auto_name(a, existing_names)
+        if name in existing_names and not args.force:
+            print(f"[colab-adopt] Session name '{name}' already exists (use --force to overwrite).", file=sys.stderr)
+            return 1
+
+        if a.endpoint in ep_to_name and ep_to_name[a.endpoint] != name:
+            state.prune_session(ep_to_name[a.endpoint])
+            existing_names.discard(ep_to_name[a.endpoint])
+
+        info = a.runtime_proxy_info
+        session = SessionState(
+            name=name,
+            token=info.token,
+            url=info.url,
+            endpoint=a.endpoint,
+            token_expires_at=info.expires_at(),
+            variant=getattr(a.variant, "name", str(a.variant)),
+            accelerator=getattr(a.accelerator, "name", str(a.accelerator)),
+            machine_shape=getattr(a.machine_shape, "name", str(a.machine_shape)),
+        )
+        state.store.add(session)
+        existing_names.add(name)
+        adopted_count += 1
+        print(
+            f"[colab-adopt] Adopted '{name}' -> {a.endpoint} "
+            f"({_hardware_label(a)} / {_shape_label(a)} / {session.variant})"
+        )
+        print(f"  Next: colab exec -s {name} \"nvidia-smi\"   |   colab ssh -s {name}   |   colab stop -s {name}")
+
+    return 0 if adopted_count > 0 else 1
+
+
+def cmd_unassign(args: argparse.Namespace) -> int:
+    state, local_sessions, assignments, ep_to_name = _load_state()
+    if not assignments:
+        print("[colab-adopt] No active sessions found on server.")
+        return 0
+
+    targets = []
+    if args.all_web_gpu:
+        targets = [a for a in assignments if a.endpoint not in ep_to_name and _is_gpu_or_tpu(a)]
+    elif args.all_unadopted:
+        targets = [a for a in assignments if a.endpoint not in ep_to_name]
+    elif args.target:
+        if args.target in local_sessions:
+            ep = local_sessions[args.target].endpoint
+            targets = [a for a in assignments if a.endpoint == ep]
+        else:
+            targets = [a for a in assignments if a.endpoint == args.target or a.endpoint.startswith(args.target)]
+        if not targets:
+            print(f"[colab-adopt] Target not found: {args.target}", file=sys.stderr)
+            return 1
+        if len(targets) > 1:
+            print(f"[colab-adopt] Ambiguous target '{args.target}': {[t.endpoint for t in targets]}", file=sys.stderr)
+            return 1
+    else:
+        print("[colab-adopt] Specify an endpoint/name, or pass --all-web-gpu / --all-unadopted.", file=sys.stderr)
+        return 2
+
+    if not targets:
+        print("[colab-adopt] No matching sessions to unassign.")
+        return 0
+
+    if not args.yes:
+        print("[colab-adopt] Sessions to unassign:")
+        for a in targets:
+            print(
+                f"  - {a.endpoint} ({_hardware_label(a)} / {_shape_label(a)}, "
+                f"local={ep_to_name.get(a.endpoint, '[?] web')})"
+            )
+        ans = input("Proceed with unassigning these runtime(s)? [y/N]: ").strip().lower()
+        if ans not in ("y", "yes"):
+            print("[colab-adopt] Cancelled.")
+            return 0
+
+    for a in targets:
+        state.client.unassign(a.endpoint)
+        local_name = ep_to_name.get(a.endpoint)
+        if local_name:
+            state.prune_session(local_name)
+        print(f"[colab-adopt] Unassigned {a.endpoint} ({_hardware_label(a)} / {_shape_label(a)})")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="colab-adopt",
+        description="Adopt browser-opened Google Colab [?] runtimes into google-colab-cli or cleanly unassign them.",
+    )
+    p.add_argument(
+        "--profile-home",
+        default=None,
+        help="Optional isolated HOME directory for multi-account setups (sets HOME, XDG_CONFIG_HOME, XDG_DATA_HOME).",
+    )
+    sub = p.add_subparsers(dest="command")
+
+    sub.add_parser("list", help="List all server-side Colab sessions (including [?] web runtimes).")
+
+    p_adopt = sub.add_parser("adopt", help="Adopt a browser-opened [?] runtime into local colab-cli sessions.json.")
+    p_adopt.add_argument("endpoint", nargs="?", default=None, help="Endpoint ID (or unique prefix). Auto-selects if omitted.")
+    p_adopt.add_argument("-n", "--name", default=None, help="Local session name to bind (default: auto, e.g. g4, a100, l4).")
+    p_adopt.add_argument("--gpu-only", action="store_true", help="Only consider GPU/TPU runtimes.")
+    p_adopt.add_argument("--all", action="store_true", help="Adopt all unadopted runtimes.")
+    p_adopt.add_argument("-f", "--force", action="store_true", help="Overwrite existing local binding if present.")
+
+    p_un = sub.add_parser("unassign", help="Terminate/unassign a [?] web runtime or named session to stop CU billing.")
+    p_un.add_argument("target", nargs="?", default=None, help="Endpoint ID (or unique prefix) or local session name.")
+    p_un.add_argument("--all-web-gpu", action="store_true", help="Unassign all unadopted [?] web GPU/TPU runtimes.")
+    p_un.add_argument("--all-unadopted", action="store_true", help="Unassign all unadopted [?] web runtimes (incl. CPU).")
+    p_un.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    _apply_profile_env(args.profile_home)
+
+    cmd = args.command or "list"
+    if cmd == "list":
+        return cmd_list(args)
+    if cmd == "adopt":
+        return cmd_adopt(args)
+    if cmd == "unassign":
+        return cmd_unassign(args)
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

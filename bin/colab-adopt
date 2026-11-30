@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve symlink to find colab_adopt.py next to this launcher
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+ORIG_HOME="${HOME}"
+find_colab_python() {
+  if [ -n "${COLAB_CLI_PYTHON:-}" ] && [ -x "${COLAB_CLI_PYTHON}" ]; then
+    echo "${COLAB_CLI_PYTHON}"
+    return 0
+  fi
+  for cand in \
+    "${ORIG_HOME}/.local/share/google-colab-cli-venv/bin/python" \
+    "${ORIG_HOME}/.local/share/google-colab-cli-venv/bin/python3"; do
+    if [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  if command -v colab >/dev/null 2>&1; then
+    local colab_bin shebang py
+    colab_bin="$(command -v colab)"
+    shebang="$(head -n 1 "$colab_bin" 2>/dev/null || true)"
+    if [[ "$shebang" == "#!"* ]]; then
+      py="${shebang#\#!}"
+      py="${py#"${py%%[![:space:]]*}"}"
+      py="${py%%[[:space:]]*}"
+      if [ -x "$py" ] && [[ "$py" != */env ]]; then
+        echo "$py"
+        return 0
+      fi
+    fi
+  fi
+  command -v python3
+}
+
+PY_BIN="$(find_colab_python)"
+exec "$PY_BIN" "${SCRIPT_DIR}/colab_adopt.py" "$@"
