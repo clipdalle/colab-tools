@@ -10,8 +10,11 @@ by adopting runtimes provisioned via the Colab Web UI into colab-cli's StateStor
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -190,9 +193,183 @@ def cmd_adopt(args: argparse.Namespace) -> int:
             f"[colab-adopt] Adopted '{name}' -> {a.endpoint} "
             f"({_hardware_label(a)} / {_shape_label(a)} / {session.variant})"
         )
-        print(f"  Next: colab exec -s {name} \"nvidia-smi\"   |   colab ssh -s {name}   |   colab stop -s {name}")
+        print(
+            f"  Next: colab-adopt region {name}   |   colab ssh -s {name}   |   colab stop -s {name}"
+        )
 
     return 0 if adopted_count > 0 else 1
+
+
+def _find_colab_bin() -> str:
+    sibling = Path(sys.executable).resolve().parent / "colab"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    found = shutil.which("colab")
+    if found:
+        return found
+    print("Error: `colab` CLI binary not found on PATH or alongside Python.", file=sys.stderr)
+    raise SystemExit(1)
+
+
+_REGION_PROBE_PY = r"""
+import json, subprocess, urllib.request
+
+out = {"gpu": None, "cpu": None, "ram": None, "ip_info": None, "error": None}
+try:
+    out["gpu"] = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+        text=True,
+        stderr=subprocess.DEVNULL,
+    ).strip()
+except Exception:
+    out["gpu"] = "N/A"
+
+try:
+    out["cpu"] = subprocess.check_output(["nproc"], text=True).strip()
+    mem_line = subprocess.check_output(["free", "-h"], text=True).splitlines()[1].split()
+    out["ram"] = mem_line[1] if len(mem_line) > 1 else None
+except Exception:
+    pass
+
+for url in ("https://ipinfo.io/json", "http://ip-api.com/json"):
+    try:
+        with urllib.request.urlopen(url, timeout=8) as r:
+            d = json.loads(r.read().decode())
+        if "ip" in d:
+            out["ip_info"] = {
+                "ip": d.get("ip"),
+                "city": d.get("city"),
+                "region": d.get("region"),
+                "country": d.get("country"),
+                "org": d.get("org"),
+                "timezone": d.get("timezone"),
+            }
+            break
+        if "query" in d:
+            out["ip_info"] = {
+                "ip": d.get("query"),
+                "city": d.get("city"),
+                "region": d.get("regionName"),
+                "country": d.get("countryCode"),
+                "org": d.get("org") or d.get("isp"),
+                "timezone": d.get("timezone"),
+            }
+            break
+    except Exception as e:
+        out["error"] = str(e)
+
+print("COLAB_REGION_JSON:" + json.dumps(out, ensure_ascii=False))
+""".strip()
+
+
+def cmd_region(args: argparse.Namespace) -> int:
+    _state, local_sessions, assignments, ep_to_name = _load_state()
+    if not assignments:
+        print("[colab-adopt] No active sessions found on server.")
+        return 1
+
+    active_eps = {a.endpoint: a for a in assignments}
+    adopted_active = [
+        (name, active_eps[s.endpoint])
+        for name, s in local_sessions.items()
+        if s.endpoint in active_eps
+    ]
+
+    targets: List[Tuple[str, object]] = []
+    if args.all:
+        targets = adopted_active
+    elif args.target:
+        if args.target in local_sessions and local_sessions[args.target].endpoint in active_eps:
+            targets = [(args.target, active_eps[local_sessions[args.target].endpoint])]
+        else:
+            matches = [
+                a for a in assignments
+                if a.endpoint == args.target or a.endpoint.startswith(args.target)
+            ]
+            if not matches:
+                print(f"[colab-adopt] Session/endpoint not found: {args.target}", file=sys.stderr)
+                return 1
+            if len(matches) > 1:
+                print(
+                    f"[colab-adopt] Ambiguous target '{args.target}': {[m.endpoint for m in matches]}",
+                    file=sys.stderr,
+                )
+                return 1
+            a = matches[0]
+            local_name = ep_to_name.get(a.endpoint)
+            if not local_name:
+                print(
+                    f"[colab-adopt] Endpoint {a.endpoint} is not adopted yet. "
+                    f"Run `colab-adopt adopt {a.endpoint}` first.",
+                    file=sys.stderr,
+                )
+                return 1
+            targets = [(local_name, a)]
+    else:
+        if len(adopted_active) == 1:
+            targets = adopted_active
+        elif len(adopted_active) > 1:
+            print("[colab-adopt] Multiple adopted sessions found; pass a session name or `--all`:")
+            for name, a in adopted_active:
+                print(f"  - {name}  ({a.endpoint}, {_hardware_label(a)})")
+            return 1
+        else:
+            print(
+                "[colab-adopt] No adopted active sessions found. "
+                "Run `colab-adopt adopt` first, or `colab-adopt list` to inspect."
+            )
+            return 1
+
+    if not targets:
+        print("[colab-adopt] No adopted active sessions to probe.")
+        return 1
+
+    colab_bin = _find_colab_bin()
+    results = []
+    rc = 0
+    for name, a in targets:
+        proc = subprocess.run(
+            [colab_bin, "exec", "-s", name],
+            input=_REGION_PROBE_PY,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        payload = None
+        for line in proc.stdout.splitlines():
+            if line.startswith("COLAB_REGION_JSON:"):
+                payload = json.loads(line.split("COLAB_REGION_JSON:", 1)[1])
+                break
+        if proc.returncode != 0 or payload is None:
+            rc = 1
+            err = (proc.stderr or proc.stdout).strip()
+            print(f"[colab-adopt] Failed to probe '{name}' ({a.endpoint}): {err}", file=sys.stderr)
+            continue
+
+        item = {
+            "name": name,
+            "endpoint": a.endpoint,
+            "hardware": _hardware_label(a),
+            "shape": _shape_label(a),
+            **payload,
+        }
+        results.append(item)
+
+        if not args.json:
+            ip_info = payload.get("ip_info") or {}
+            loc_parts = [p for p in (ip_info.get("city"), ip_info.get("region"), ip_info.get("country")) if p]
+            loc = ", ".join(loc_parts) if loc_parts else "unknown"
+            print(f"[{name}] {a.endpoint} ({_hardware_label(a)} / {_shape_label(a)})")
+            print(f"  GPU : {payload.get('gpu')}")
+            print(f"  Host: {payload.get('cpu') or '?'} vCPU | {payload.get('ram') or '?'} RAM")
+            print(
+                f"  IP  : {ip_info.get('ip', 'unknown')} | {loc} | "
+                f"{ip_info.get('timezone', '?')} ({ip_info.get('org', '?')})"
+            )
+
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    return rc
 
 
 def cmd_unassign(args: argparse.Namespace) -> int:
@@ -274,6 +451,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_un.add_argument("--all-unadopted", action="store_true", help="Unassign all unadopted [?] web runtimes (incl. CPU).")
     p_un.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
 
+    p_reg = sub.add_parser("region", help="Probe GPU specs and egress IP/region of an adopted Colab runtime.")
+    p_reg.add_argument("target", nargs="?", default=None, help="Local session name or endpoint prefix (auto-selects if only 1).")
+    p_reg.add_argument("--all", action="store_true", help="Probe all active adopted sessions.")
+    p_reg.add_argument("--json", action="store_true", help="Output probe result as JSON.")
+
     return p
 
 
@@ -289,6 +471,8 @@ def main() -> int:
         return cmd_adopt(args)
     if cmd == "unassign":
         return cmd_unassign(args)
+    if cmd == "region":
+        return cmd_region(args)
     parser.print_help()
     return 2
 

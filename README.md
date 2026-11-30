@@ -41,15 +41,38 @@ cd colab-tools
    colab-adopt adopt -n g4
    colab-adopt adopt gpu-g4-s-xxxx -n g4
    ```
-4. Use all native `colab` commands immediately:
+4. Use all native `colab` commands immediately (note: `colab exec` reads Python code from **stdin**):
    ```bash
-   colab exec -s g4 "nvidia-smi"
+   # Probe GPU model, CPU/RAM, and VM egress IP/region in one command:
+   colab-adopt region g4
+
+   # Run Python via stdin in colab exec:
+   colab exec -s g4 <<'PY'
+   import subprocess
+   print(subprocess.check_output(["nvidia-smi"]).decode())
+   PY
+
    colab ssh -s g4
    colab upload -s g4 local_file.tar /content/
    colab stop -s g4
    ```
 
-### 3. Stop Orphaned `[?]` Web Runtimes (Stop CU Billing)
+> **Tip for `colab new` 503 retries:** Before falling back to the browser UI, you can give native `colab new` more retry patience for slow cold-starting GPUs (`G4`/`A100`/`H100`):
+> ```bash
+> COLAB_CLI_ASSIGN_RETRIES=5 COLAB_CLI_RETRY_BACKOFF=10 colab new -s g4 --gpu G4
+> ```
+
+### 3. Probe GPU & VM Region (`colab-adopt region`)
+
+Inspect an adopted session's GPU specs, CPU/RAM, and live egress IP/region (uses `ipinfo.io` with `ip-api.com` fallback, since Colab containers return 404 on GCP metadata `/instance/zone`):
+
+```bash
+colab-adopt region        # auto-selects when 1 adopted session is active
+colab-adopt region g4
+colab-adopt region --all --json
+```
+
+### 4. Stop Orphaned `[?]` Web Runtimes (Stop CU Billing)
 
 Standard `colab stop -s <endpoint>` cannot stop unadopted `[?]` web runtimes. Use `colab-adopt unassign`:
 
@@ -61,7 +84,7 @@ colab-adopt unassign gpu-l4-s-xxxx -y
 colab-adopt unassign --all-web-gpu
 ```
 
-### 4. Multi-Account Profiles (e.g. `colab2`)
+### 5. Multi-Account Profiles (e.g. `colab2`)
 
 Pass `--profile-home` pointing to your isolated account home directory (sets `HOME`, `XDG_CONFIG_HOME`, and `XDG_DATA_HOME` before loading `colab_cli`):
 
